@@ -1,0 +1,841 @@
+--- a/include/linux/skbuff.h
++++ b/include/linux/skbuff.h
+@@ -1011,6 +1011,7 @@
+ #endif
+ 	__u8			unreadable:1;
+ 	__u8			tc_depth:2;
++	__u8			ppe_ka:1;
+ #if defined(CONFIG_NET_SCHED) || defined(CONFIG_NET_XGRESS)
+ 	__u16			tc_index;	/* traffic control index */
+ #endif
+--- a/include/linux/mtk_ppe_wifi.h
++++ b/include/linux/mtk_ppe_wifi.h
+@@ -3,6 +3,13 @@
+ #define _LINUX_MTK_PPE_WIFI_H
+ 
+ #include <linux/skbuff.h>
++
++struct mtk_ka_delta {
++	u64 bytes;
++	u64 packets;
++};
++
++bool mtk_ppe_ka_read(unsigned long cookie, struct mtk_ka_delta *delta);
+ 
+ #define MTK_WARP_RX_MAGIC 0x78
+ 
+@@ -27,5 +34,5 @@
+ 		memcpy(skb->head, &meta, sizeof(meta));
+ }
+ 
+-void mtk_ppe_wifi_rx_check(struct sk_buff *skb);
++bool mtk_ppe_wifi_rx_check(struct sk_buff *skb);
+ #endif
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.h
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.h
+@@ -37,6 +37,7 @@
+ 
+ /* CONFIG_MEDIATEK_NETSYS_V2 */
+ #define MTK_FOE_IB1_BIND_TIMESTAMP_V2	GENMASK(7, 0)
++#define MTK_FOE_IB1_BIND_KEEPALIVE_V2	BIT(13)
+ #define MTK_FOE_IB1_BIND_SRC_PORT_V2	GENMASK(11, 8)
+ #define MTK_FOE_IB1_BIND_VLAN_LAYER_V2	GENMASK(16, 14)
+ #define MTK_FOE_IB1_BIND_PPPOE_V2	BIT(17)
+@@ -317,6 +318,7 @@
+ };
+ 
+ struct mtk_flow_entry {
++	struct rcu_head rcu;
+ 	union {
+ 		/* regular flows + L2 subflows */
+ 		struct {
+@@ -401,7 +403,8 @@
+ void mtk_ppe_start(struct mtk_ppe *ppe);
+ int mtk_ppe_stop(struct mtk_ppe *ppe);
+ int mtk_ppe_prepare_reset(struct mtk_ppe *ppe);
+-struct mtk_foe_accounting *mtk_ppe_mib_entry_read(struct mtk_ppe *ppe, u16 index);
++void mtk_ppe_mib_snapshot(struct mtk_ppe *ppe, u16 index,
++			  struct mtk_foe_accounting *out);
+ 
+ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash);
+ static inline void
+@@ -461,8 +464,14 @@
+ void mtk_foe_entry_clear(struct mtk_ppe *ppe, struct mtk_flow_entry *entry);
+ int mtk_ppe_debugfs_init(struct mtk_ppe *ppe, int index);
+ int mtk_ppe_internal_debugfs_init(struct mtk_eth *eth);
++struct mtk_ka_delta;
++bool mtk_flow_ka_read(struct mtk_eth *eth, unsigned long cookie,
++		      struct mtk_ka_delta *delta);
++bool mtk_foe_ka_read(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
++		     struct mtk_ka_delta *delta);
++
+ void mtk_foe_entry_get_stats(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
+-			     int *idle);
++			     int *idle, u64 *packets, u64 *bytes);
+ int mtk_flow_entry_match_len(struct mtk_eth *eth, struct mtk_foe_entry *entry);
+ bool mtk_flow_entry_match(struct mtk_eth *eth, struct mtk_flow_entry *entry,
+ 			  struct mtk_foe_entry *data, int len);
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -16,6 +16,7 @@
+ #include <net/ipv6.h>
+ #include <net/netfilter/nf_flow_table.h>
+ 
++#include <linux/mtk_ppe_wifi.h>
+ #include "mtk_eth_soc.h"
+ #include "mtk_ppe.h"
+ #include "mtk_ppe_regs.h"
+@@ -98,17 +99,17 @@
+ 	return ret;
+ }
+ 
+-static int mtk_ppe_mib_wait_busy(struct mtk_ppe *ppe)
++static int mtk_ppe_mib_wait_busy(struct mtk_ppe *ppe, unsigned int timeout)
+ {
+ 	int ret;
+ 	u32 val;
+ 
+ 	ret = readl_poll_timeout_atomic(ppe->base + MTK_PPE_MIB_SER_CR, val,
+ 					!(val & MTK_PPE_MIB_SER_CR_ST),
+-					20, MTK_PPE_WAIT_TIMEOUT_US);
++					1, timeout);
+ 
+ 	if (ret)
+-		dev_err(ppe->dev, "MIB table busy");
++		dev_err_ratelimited(ppe->dev, "MIB table busy");
+ 
+ 	return ret;
+ }
+@@ -122,12 +123,16 @@
+ 	return ppe->acct_table + index * sizeof(struct mtk_foe_accounting);
+ }
+ 
+-struct mtk_foe_accounting *mtk_ppe_mib_entry_read(struct mtk_ppe *ppe, u16 index)
++static struct mtk_foe_accounting *
++mtk_ppe_mib_read(struct mtk_ppe *ppe, u16 index, unsigned int timeout)
+ {
+ 	u32 val, cnt_r0, cnt_r1, cnt_r2;
+ 	struct mtk_foe_accounting *acct;
+ 	int ret;
+ 
++	if (!ppe->acct_table ||
++	    (ppe_r32(ppe, MTK_PPE_MIB_SER_CR) & MTK_PPE_MIB_SER_CR_ST))
++		return NULL;
+ 	val = FIELD_PREP(MTK_PPE_MIB_SER_CR_ADDR, index) | MTK_PPE_MIB_SER_CR_ST;
+ 	ppe_w32(ppe, MTK_PPE_MIB_SER_CR, val);
+ 
+@@ -135,9 +140,9 @@
+ 	if (!acct)
+ 		return NULL;
+ 
+-	ret = mtk_ppe_mib_wait_busy(ppe);
++	ret = mtk_ppe_mib_wait_busy(ppe, timeout);
+ 	if (ret)
+-		return acct;
++		return NULL;
+ 
+ 	cnt_r0 = readl(ppe->base + MTK_PPE_MIB_SER_R0);
+ 	cnt_r1 = readl(ppe->base + MTK_PPE_MIB_SER_R1);
+@@ -159,6 +164,24 @@
+ 	}
+ 
+ 	return acct;
++}
++
++static struct mtk_foe_accounting *
++mtk_ppe_mib_entry_read(struct mtk_ppe *ppe, u16 index)
++{
++	return mtk_ppe_mib_read(ppe, index, MTK_PPE_WAIT_TIMEOUT_US) ?:
++	       mtk_ppe_acct_data(ppe, index);
++}
++
++void mtk_ppe_mib_snapshot(struct mtk_ppe *ppe, u16 index,
++			  struct mtk_foe_accounting *out)
++{
++	struct mtk_foe_accounting *acct = mtk_ppe_acct_data(ppe, index);
++
++	spin_lock_bh(&ppe_lock);
++	if (acct)
++		*out = *acct;
++	spin_unlock_bh(&ppe_lock);
+ }
+ 
+ static void mtk_ppe_cache_write(struct mtk_ppe *ppe, u32 line, u32 tag,
+@@ -442,6 +465,10 @@
+ 		      FIELD_PREP(MTK_FOE_IB1_PACKET_TYPE_V2, type) |
+ 		      FIELD_PREP(MTK_FOE_IB1_UDP, l4proto == IPPROTO_UDP) |
+ 		      MTK_FOE_IB1_BIND_CACHE_V2 | MTK_FOE_IB1_BIND_TTL_V2;
++		if (IS_ENABLED(CONFIG_NET_MEDIATEK_PPE_WARP) && eth->soc->has_accounting &&
++		    (type == MTK_PPE_PKT_TYPE_IPV4_HNAPT ||
++		     type == MTK_PPE_PKT_TYPE_IPV6_ROUTE_5T))
++			val |= MTK_FOE_IB1_BIND_KEEPALIVE_V2;
+ 		entry->ib1 = val;
+ 
+ 		val = FIELD_PREP(MTK_FOE_IB2_DEST_PORT_V2, pse_port) |
+@@ -955,19 +982,61 @@
+ 	}
+ }
+ 
++/* RCU protects entry storage. ppe_lock serializes unbind and MIB reads. */
++bool mtk_foe_ka_read(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
++		     struct mtk_ka_delta *delta)
++{
++	struct mtk_foe_accounting *acct;
++	struct mtk_foe_entry foe = {};
++	bool ok = false;
++	u16 hash;
++	int len;
++
++	spin_lock_bh(&ppe_lock);
++	hash = entry->hash;
++	if (hash >= MTK_PPE_ENTRIES || entry->type != MTK_FLOW_TYPE_L4 ||
++	    !ppe->accounting || hlist_unhashed(&entry->list))
++		goto out;
++
++	len = mtk_flow_entry_match_len(ppe->eth, &entry->data);
++	memcpy(&foe, mtk_foe_get_entry(ppe, hash), len);
++	if (FIELD_GET(MTK_FOE_IB1_STATE, foe.ib1) != MTK_FOE_STATE_BIND ||
++	    !(foe.ib1 & MTK_FOE_IB1_BIND_KEEPALIVE_V2) ||
++	    mtk_get_ib1_pkt_type(ppe->eth, foe.ib1) !=
++	    mtk_get_ib1_pkt_type(ppe->eth, entry->data.ib1) ||
++	    !mtk_flow_entry_match(ppe->eth, entry, &foe, len))
++		goto out;
++
++	/* Bound the wait in NAPI. Share the reporting baseline with TC. */
++	acct = mtk_ppe_mib_read(ppe, hash, 100);
++	if (!acct)
++		goto out;
++	delta->bytes = entry->prev_bytes + acct->bytes - entry->bytes;
++	delta->packets = entry->prev_packets + acct->packets - entry->packets;
++	entry->bytes += delta->bytes;
++	entry->packets += delta->packets;
++	ok = true;
++out:
++	spin_unlock_bh(&ppe_lock);
++	return ok;
++}
++
+ void mtk_foe_entry_get_stats(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
+-			     int *idle)
+-{
++			     int *idle, u64 *packets, u64 *bytes)
++{
++	spin_lock_bh(&ppe_lock);
++	*packets = entry->packets;
++	*bytes = entry->bytes;
+ 	entry->packets = entry->prev_packets;
+ 	entry->bytes = entry->prev_bytes;
+-
+-	spin_lock_bh(&ppe_lock);
+ 
+ 	if (entry->type == MTK_FLOW_TYPE_L2)
+ 		mtk_flow_entry_update_l2(ppe, entry);
+ 	else
+ 		mtk_flow_entry_update(ppe, entry, &entry->packets, &entry->bytes);
+ 
++	*packets = entry->packets - *packets;
++	*bytes = entry->bytes - *bytes;
+ 	*idle = __mtk_foe_entry_idle_time(ppe, entry->data.ib1);
+ 
+ 	spin_unlock_bh(&ppe_lock);
+@@ -1223,6 +1292,12 @@
+ 		    skb->len < 100 && ppe->eth->soc->caps != MT7987_CAPS)
+ 			goto out;
+ 
++		/* A new binding resets the slot counter. Retain what KA reported. */
++		if (entry->data.ib1 & MTK_FOE_IB1_BIND_KEEPALIVE_V2 &&
++		    mtk_is_netsys_v2_or_greater(ppe->eth)) {
++			entry->prev_bytes = entry->bytes;
++			entry->prev_packets = entry->packets;
++		}
+ 		entry->hash = hash;
+ 		__mtk_foe_entry_commit(ppe, &entry->data, hash);
+ 		found = true;
+@@ -1448,10 +1523,14 @@
+ 	      FIELD_PREP(MTK_PPE_TB_CFG_SEARCH_MISS,
+ 			 MTK_PPE_SEARCH_MISS_ACTION_FORWARD_BUILD) |
+ 	      FIELD_PREP(MTK_PPE_TB_CFG_KEEPALIVE,
+-			 MTK_PPE_KEEPALIVE_DISABLE) |
++			 IS_ENABLED(CONFIG_NET_MEDIATEK_PPE_WARP) && ppe->accounting &&
++			 mtk_is_netsys_v2_or_greater(ppe->eth) ?
++			 MTK_PPE_KEEPALIVE_DUP_CPU : MTK_PPE_KEEPALIVE_DISABLE) |
+ 	      FIELD_PREP(MTK_PPE_TB_CFG_HASH_MODE, 1) |
+ 	      FIELD_PREP(MTK_PPE_TB_CFG_SCAN_MODE,
+-			 MTK_PPE_SCAN_MODE_CHECK_AGE) |
++			 IS_ENABLED(CONFIG_NET_MEDIATEK_PPE_WARP) && ppe->accounting &&
++			 mtk_is_netsys_v2_or_greater(ppe->eth) ?
++			 MTK_PPE_SCAN_MODE_KEEPALIVE_AGE : MTK_PPE_SCAN_MODE_CHECK_AGE) |
+ 	      FIELD_PREP(MTK_PPE_TB_CFG_ENTRY_NUM,
+ 			 MTK_PPE_ENTRIES_SHIFT);
+ 	if (mtk_is_netsys_v2_or_greater(ppe->eth))
+@@ -1497,6 +1576,14 @@
+ 	      FIELD_PREP(MTK_PPE_BIND_AGE1_DELTA_TCP, 30);
+ 	ppe_w32(ppe, MTK_PPE_BIND_AGE1, val);
+ 
++	if (IS_ENABLED(CONFIG_NET_MEDIATEK_PPE_WARP) && ppe->accounting &&
++	    mtk_is_netsys_v2_or_greater(ppe->eth)) {
++		val = FIELD_PREP(MTK_PPE_KEEPALIVE_TIME, 1) |
++		      FIELD_PREP(MTK_PPE_KEEPALIVE_TIME_TCP, 1) |
++		      FIELD_PREP(MTK_PPE_KEEPALIVE_TIME_UDP, 1);
++		ppe_w32(ppe, MTK_PPE_KEEPALIVE, val);
++	}
++
+ 	val = MTK_PPE_BIND_LIMIT0_QUARTER | MTK_PPE_BIND_LIMIT0_HALF;
+ 	ppe_w32(ppe, MTK_PPE_BIND_LIMIT0, val);
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
+@@ -91,7 +91,7 @@
+ 		struct mtk_foe_entry *entry = mtk_foe_get_entry(ppe, i);
+ 		struct mtk_foe_mac_info *l2;
+ 		struct mtk_flow_addr_info ai = {};
+-		struct mtk_foe_accounting *acct;
++		struct mtk_foe_accounting acct = {};
+ 		unsigned char h_source[ETH_ALEN];
+ 		unsigned char h_dest[ETH_ALEN];
+ 		int type, state;
+@@ -105,7 +105,7 @@
+ 		if (bind && state != MTK_FOE_STATE_BIND)
+ 			continue;
+ 
+-		acct = mtk_ppe_mib_entry_read(ppe, i);
++		mtk_ppe_mib_snapshot(ppe, i, &acct);
+ 
+ 		type = mtk_get_ib1_pkt_type(ppe->eth, entry->ib1);
+ 		seq_printf(m, "%05x %s %7s", i,
+@@ -186,7 +186,7 @@
+ 			      " packets=%llu bytes=%llu\n",
+ 			   h_source, h_dest, ntohs(l2->etype),
+ 			   l2->vlan1, l2->vlan2, entry->ib1, ib2,
+-			   acct ? acct->packets : 0, acct ? acct->bytes : 0);
++			   acct.packets, acct.bytes);
+ 	}
+ 
+ 	return 0;
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -951,6 +951,8 @@
+ 	if (!entry)
+ 		return -ENOMEM;
+ 
++	if (!f->flow && mtk_is_netsys_v2_or_greater(eth))
++		foe.ib1 &= ~MTK_FOE_IB1_BIND_KEEPALIVE_V2;
+ 	entry->cookie = f->cookie;
+ 	memcpy(&entry->data, &foe, sizeof(entry->data));
+ 	entry->wed_index = wed_index;
+@@ -991,9 +993,22 @@
+ 			       mtk_flow_ht_params);
+ 	if (entry->wed_index >= 0)
+ 		mtk_wed_flow_remove(entry->wed_index);
+-	kfree(entry);
++	kfree_rcu(entry, rcu);
+ 
+ 	return 0;
++}
++
++bool mtk_flow_ka_read(struct mtk_eth *eth, unsigned long cookie,
++		      struct mtk_ka_delta *delta)
++{
++	struct mtk_flow_entry *entry;
++
++	entry = rhashtable_lookup(&eth->flow_table, &cookie, mtk_flow_ht_params);
++	if (!entry || entry->ppe_index >= ARRAY_SIZE(eth->ppe) ||
++	    !eth->ppe[entry->ppe_index])
++		return false;
++
++	return mtk_foe_ka_read(eth->ppe[entry->ppe_index], entry, delta);
+ }
+ 
+ static int
+@@ -1008,11 +1023,10 @@
+ 	if (!entry)
+ 		return -ENOENT;
+ 
+-	packets = entry->packets;
+-	bytes = entry->bytes;
+-	mtk_foe_entry_get_stats(eth->ppe[entry->ppe_index], entry, &idle);
+-	f->stats.pkts += entry->packets - packets;
+-	f->stats.bytes += entry->bytes - bytes;
++	mtk_foe_entry_get_stats(eth->ppe[entry->ppe_index], entry, &idle,
++				&packets, &bytes);
++	f->stats.pkts += packets;
++	f->stats.bytes += bytes;
+ 	f->stats.lastused = jiffies - idle * HZ;
+ 
+ 	return 0;
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -40,6 +40,18 @@
+ #include "mtk_eth_dbg.h"
+ #include "mtk_wed.h"
+ 
++/* Negative means discard, zero is ordinary RX, positive is a KA copy. */
++static int mtk_ka_classify(struct mtk_ppe *ppe, u32 hash, u32 invalid)
++{
++	struct mtk_foe_entry *foe;
++
++	if (!ppe || !ppe->foe_table || hash == invalid || hash >= MTK_PPE_ENTRIES)
++		return -EINVAL;
++	foe = mtk_foe_get_entry(ppe, hash);
++	return FIELD_GET(MTK_FOE_IB1_STATE, READ_ONCE(foe->ib1)) ==
++	       MTK_FOE_STATE_BIND;
++}
++
+ #ifdef CONFIG_NET_MEDIATEK_PPE_WARP
+ #include <linux/mtk_ppe_wifi.h>
+ 
+@@ -52,25 +64,46 @@
+ 		synchronize_rcu();
+ }
+ 
+-void mtk_ppe_wifi_rx_check(struct sk_buff *skb)
++bool mtk_ppe_ka_read(unsigned long cookie, struct mtk_ka_delta *delta)
++{
++	struct mtk_ppe *ppe;
++	bool ok;
++
++	rcu_read_lock();
++	ppe = rcu_dereference(wifi_ppe0);
++	ok = ppe && mtk_flow_ka_read(ppe->eth, cookie, delta);
++	rcu_read_unlock();
++	return ok;
++}
++EXPORT_SYMBOL_GPL(mtk_ppe_ka_read);
++
++bool mtk_ppe_wifi_rx_check(struct sk_buff *skb)
+ {
+ 	struct mtk_warp_rx_meta meta;
+ 	struct mtk_ppe *ppe;
++	int ka = 0;
+ 
+ 	if (!skb->dev || !skb_mac_header_was_set(skb) ||
+ 	    skb_mac_header(skb) < skb->head + sizeof(meta) ||
+ 	    skb_mac_header(skb) + ETH_HLEN > skb->data)
+-		return;
++		return true;
+ 
+ 	memcpy(&meta, skb->head, sizeof(meta));
+ 	if (meta.magic != MTK_WARP_RX_MAGIC ||
+-	    meta.reason != MTK_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+-		return;
++	    (meta.reason != MTK_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED &&
++	     meta.reason != MTK_PPE_CPU_REASON_KEEPALIVE_DUP_OLD_HDR))
++		return true;
+ 
+ 	rcu_read_lock();
+ 	ppe = rcu_dereference(wifi_ppe0);
+-	mtk_ppe_check_skb(ppe, skb, meta.entry);
++	if (meta.reason == MTK_PPE_CPU_REASON_KEEPALIVE_DUP_OLD_HDR) {
++		ka = mtk_ka_classify(ppe, meta.entry, 0x3fff);
++		skb->ppe_ka = ka > 0;
++	} else if (ppe && meta.entry != 0x3fff && meta.entry < MTK_PPE_ENTRIES) {
++		mtk_ppe_check_skb(ppe, skb, meta.entry);
++	}
+ 	rcu_read_unlock();
++	return ka >= 0;
+ }
+ EXPORT_SYMBOL_GPL(mtk_ppe_wifi_rx_check);
+ #else
+@@ -2931,6 +2964,7 @@
+ 		u32 hash, reason;
+ 		u16 cdrt = 0;
+ 		bool ppd = false;
++		int ka = 0;
+ 		int mac = 0;
+ 
+ 		idx = NEXT_DESP_IDX(ring->calc_idx, ring->dma_size);
+@@ -2979,7 +3013,27 @@
+ 
+ 		if (!netdev)
+ 			netdev = eth->netdev[mac];
+-		ppe_idx = eth->mac[mac]->ppe_idx;
++		ppe_idx = ppd ? 0 : eth->mac[mac]->ppe_idx;
++		if (mtk_is_netsys_v3_or_greater(eth)) {
++			reason = FIELD_GET(MTK_RXD5_PPE_CPU_REASON, trxd.rxd5);
++			hash = trxd.rxd5 & MTK_RXD5_FOE_ENTRY;
++			rxdcsum = &trxd.rxd3;
++		} else {
++			reason = FIELD_GET(MTK_RXD4_PPE_CPU_REASON, trxd.rxd4);
++			hash = trxd.rxd4 & MTK_RXD4_FOE_ENTRY;
++			rxdcsum = &trxd.rxd4;
++		}
++
++		if (unlikely((unsigned int)ppe_idx >= ARRAY_SIZE(eth->ppe)))
++			goto release_desc;
++		if (unlikely(reason == MTK_PPE_CPU_REASON_KEEPALIVE_DUP_OLD_HDR) &&
++		    mtk_is_netsys_v2_or_greater(eth)) {
++			ka = mtk_ka_classify(eth->ppe[ppe_idx], hash,
++					     mtk_is_netsys_v3_or_greater(eth) ?
++					     MTK_RXD5_FOE_ENTRY : MTK_RXD4_FOE_ENTRY);
++			if (ka < 0)
++				goto release_desc;
++		}
+ 
+ 		if (unlikely(test_bit(MTK_RESETTING, &eth->state)))
+ 			goto release_desc;
+@@ -3009,7 +3063,7 @@
+ 					 false);
+ 			xdp_buff_clear_frags_flag(&xdp);
+ 
+-			ret = mtk_xdp_run(eth, ring, &xdp, netdev);
++			ret = ka ? XDP_PASS : mtk_xdp_run(eth, ring, &xdp, netdev);
+ 			if (ret == XDP_REDIRECT)
+ 				xdp_flush = true;
+ 
+@@ -3076,21 +3130,10 @@
+ 		if (MTK_HAS_CAPS(eth->soc->caps, MTK_HWTSTAMP) && eth->rx_ts_enabled)
+ 			mtk_ptp_hwtstamp_process_rx(eth->netdev[mac], skb);
+ 
+-		if (mtk_is_netsys_v3_or_greater(eth)) {
+-			reason = FIELD_GET(MTK_RXD5_PPE_CPU_REASON, trxd.rxd5);
+-			hash = trxd.rxd5 & MTK_RXD5_FOE_ENTRY;
+-			if (hash != MTK_RXD5_FOE_ENTRY)
+-				skb_set_hash(skb, jhash_1word(hash, 0),
+-					     PKT_HASH_TYPE_L4);
+-			rxdcsum = &trxd.rxd3;
+-		} else {
+-			reason = FIELD_GET(MTK_RXD4_PPE_CPU_REASON, trxd.rxd4);
+-			hash = trxd.rxd4 & MTK_RXD4_FOE_ENTRY;
+-			if (hash != MTK_RXD4_FOE_ENTRY)
+-				skb_set_hash(skb, jhash_1word(hash, 0),
+-					     PKT_HASH_TYPE_L4);
+-			rxdcsum = &trxd.rxd4;
+-		}
++		skb->ppe_ka = ka > 0;
++		if (hash != (mtk_is_netsys_v3_or_greater(eth) ?
++			     MTK_RXD5_FOE_ENTRY : MTK_RXD4_FOE_ENTRY))
++			skb_set_hash(skb, jhash_1word(hash, 0), PKT_HASH_TYPE_L4);
+ 
+ 		if (*rxdcsum & eth->soc->rx.dma_l4_valid)
+ 			skb->ip_summed = CHECKSUM_UNNECESSARY;
+@@ -3139,7 +3182,10 @@
+ 		}
+ 
+ 		skb_record_rx_queue(skb, 0);
+-		napi_gro_receive(napi, skb);
++		if (unlikely(ka))
++			netif_receive_skb(skb);
++		else
++			napi_gro_receive(napi, skb);
+ 
+ skip_rx:
+ 		ring->data[idx] = new_data;
+--- a/include/net/netfilter/nf_conntrack_acct.h
++++ b/include/net/netfilter/nf_conntrack_acct.h
+@@ -14,6 +14,9 @@
+ struct nf_conn_counter {
+ 	atomic64_t packets;
+ 	atomic64_t bytes;
++	/* Protected by ct->lock. Never dereference the identity token. */
++	unsigned long ka_owner;
++	u64 diff_bytes, diff_packets;
+ };
+ 
+ struct nf_conn_acct {
+@@ -76,6 +79,29 @@
+ #endif
+ }
+ 
++static inline void nf_ka_count(const struct sk_buff *skb, u64 *bytes, u64 *packets)
++{
++	*bytes = skb->len;
++	*packets = 1;
++	if (unlikely(skb->ppe_ka)) {
++		enum ip_conntrack_info info;
++		struct nf_conn *ct = nf_ct_get(skb, &info);
++		struct nf_conn_acct *acct = ct ? nf_conn_acct_find(ct) : NULL;
++		struct nf_conn_counter *c;
++
++		*bytes = *packets = 0;
++		if (!acct)
++			return;
++		c = &acct->counter[CTINFO2DIR(info)];
++		spin_lock_bh(&ct->lock);
++		if (c->ka_owner == (unsigned long)skb) {
++			*bytes = c->diff_bytes;
++			*packets = c->diff_packets;
++		}
++		spin_unlock_bh(&ct->lock);
++	}
++}
++
+ void nf_conntrack_acct_pernet_init(struct net *net);
+ 
+ #endif /* _NF_CONNTRACK_ACCT_H */
+--- a/include/net/netfilter/nf_conntrack.h
++++ b/include/net/netfilter/nf_conntrack.h
+@@ -217,7 +217,7 @@
+ 				      const struct sk_buff *skb,
+ 				      u32 extra_jiffies)
+ {
+-	__nf_ct_refresh_acct(ct, ctinfo, extra_jiffies, skb->len);
++	__nf_ct_refresh_acct(ct, ctinfo, extra_jiffies, skb->ppe_ka ? 0 : skb->len);
+ }
+ 
+ /* Refresh conntrack for this many jiffies */
+--- a/net/netfilter/nf_conntrack_core.c
++++ b/net/netfilter/nf_conntrack_core.c
+@@ -2117,7 +2117,8 @@
+ 		     enum ip_conntrack_info ctinfo,
+ 		     const struct sk_buff *skb)
+ {
+-	nf_ct_acct_update(ct, CTINFO2DIR(ctinfo), skb->len);
++	if (!skb->ppe_ka)
++		nf_ct_acct_update(ct, CTINFO2DIR(ctinfo), skb->len);
+ 
+ 	return nf_ct_delete(ct, 0, 0);
+ }
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -15,6 +15,7 @@
+ #include <net/neighbour.h>
+ #include <net/netfilter/nf_flow_table.h>
+ #include <net/netfilter/nf_conntrack_acct.h>
++#include <linux/mtk_ppe_wifi.h>
+ /* For layer 4 checksum field offset. */
+ #include <linux/tcp.h>
+ #include <linux/udp.h>
+@@ -437,6 +438,46 @@
+ 	return 1;
+ }
+ 
++static unsigned int nf_flow_ka(struct sk_buff *skb,
++			       struct flow_offload_tuple_rhash *th)
++{
++#if IS_REACHABLE(CONFIG_NET_MEDIATEK_SOC) && IS_ENABLED(CONFIG_NET_MEDIATEK_PPE_WARP)
++	struct nf_conn_counter *c;
++	struct nf_conn_acct *acct;
++	struct mtk_ka_delta d;
++	struct flow_offload *flow;
++	struct nf_conn *ct;
++	int dir;
++
++	if (!th)
++		return NF_DROP;
++	dir = th->tuple.dir;
++	flow = container_of(th, struct flow_offload, tuplehash[dir]);
++	ct = flow->ct;
++	if (!test_bit(NF_FLOW_HW, &flow->flags) ||
++	    test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
++	    test_bit(NF_FLOW_HW_DYING, &flow->flags) ||
++	    test_bit(NF_FLOW_HW_DEAD, &flow->flags) || nf_ct_is_dying(ct))
++		return NF_DROP;
++
++	WRITE_ONCE(flow->timeout, nf_flowtable_time_stamp + flow_offload_get_timeout(flow));
++	acct = nf_conn_acct_find(ct);
++	if (!acct || !mtk_ppe_ka_read((unsigned long)&th->tuple, &d))
++		return NF_DROP;
++	c = &acct->counter[dir];
++	spin_lock_bh(&ct->lock);
++	atomic64_add(d.bytes, &c->bytes);
++	atomic64_add(d.packets, &c->packets);
++	c->ka_owner = (unsigned long)skb;
++	c->diff_bytes = d.bytes;
++	c->diff_packets = d.packets;
++	spin_unlock_bh(&ct->lock);
++	return NF_ACCEPT;
++#else
++	return NF_DROP;
++#endif
++}
++
+ unsigned int
+ nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
+ 			const struct nf_hook_state *state)
+@@ -454,6 +495,8 @@
+ 	int ret;
+ 
+ 	tuplehash = nf_flow_offload_lookup(&ctx, flow_table, skb);
++	if (unlikely(skb->ppe_ka))
++		return nf_flow_ka(skb, tuplehash);
+ 	if (!tuplehash)
+ 		return NF_ACCEPT;
+ 
+@@ -759,6 +802,8 @@
+ 	int ret;
+ 
+ 	tuplehash = nf_flow_offload_ipv6_lookup(&ctx, flow_table, skb);
++	if (unlikely(skb->ppe_ka))
++		return nf_flow_ka(skb, tuplehash);
+ 	if (tuplehash == NULL)
+ 		return NF_ACCEPT;
+ 
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -7,6 +7,9 @@
+ #include <linux/netdevice.h>
+ #include <linux/etherdevice.h>
+ #include <net/ip.h>
++#include <linux/netfilter_ipv4.h>
++#include <linux/netfilter_ipv6.h>
++#include <linux/netfilter_bridge.h>
+ #include <net/ip6_route.h>
+ #include <net/netfilter/nf_flow_table.h>
+ #include <net/netfilter/nf_conntrack.h>
+@@ -744,8 +747,6 @@
+ 		} else {
+ 			flow_offload_del(flow_table, flow);
+ 		}
+-	} else if (test_bit(NF_FLOW_HW, &flow->flags)) {
+-		nf_flow_offload_stats(flow_table, flow);
+ 	}
+ }
+ EXPORT_SYMBOL_GPL(nf_flow_table_iterate);
+@@ -938,6 +939,25 @@
+ 	free_percpu(net->ft.stat);
+ }
+ 
++static unsigned int nf_flow_ka_drop(void *priv, struct sk_buff *skb,
++				    const struct nf_hook_state *state)
++{
++	return unlikely(skb->ppe_ka) ? NF_DROP : NF_ACCEPT;
++}
++
++static const struct nf_hook_ops ka_hooks[] = {
++	{ .hook = nf_flow_ka_drop, .pf = NFPROTO_IPV4,
++	  .hooknum = NF_INET_POST_ROUTING, .priority = NF_IP_PRI_LAST },
++#if IS_ENABLED(CONFIG_IPV6)
++	{ .hook = nf_flow_ka_drop, .pf = NFPROTO_IPV6,
++	  .hooknum = NF_INET_POST_ROUTING, .priority = NF_IP6_PRI_LAST },
++#endif
++#if IS_ENABLED(CONFIG_NETFILTER_FAMILY_BRIDGE)
++	{ .hook = nf_flow_ka_drop, .pf = NFPROTO_BRIDGE,
++	  .hooknum = NF_BR_POST_ROUTING, .priority = NF_BR_PRI_LAST },
++#endif
++};
++
+ static int nf_flow_table_pernet_init(struct net *net)
+ {
+ 	int ret;
+@@ -950,6 +970,11 @@
+ 	if (ret < 0)
+ 		goto out_proc;
+ 
++	ret = nf_register_net_hooks(net, ka_hooks, ARRAY_SIZE(ka_hooks));
++	if (ret < 0) {
++		nf_flow_table_fini_proc(net);
++		goto out_proc;
++	}
+ 	return 0;
+ 
+ out_proc:
+@@ -962,6 +987,7 @@
+ 	struct net *net;
+ 
+ 	list_for_each_entry(net, net_exit_list, exit_list) {
++		nf_unregister_net_hooks(net, ka_hooks, ARRAY_SIZE(ka_hooks));
+ 		nf_flow_table_fini_proc(net);
+ 		nf_flow_table_fini_net(net);
+ 	}
+--- a/net/netfilter/nft_counter.c
++++ b/net/netfilter/nft_counter.c
+@@ -5,6 +5,7 @@
+  * Development of this code funded by Astaro AG (http://www.astaro.com/)
+  */
+ 
++#include <net/netfilter/nf_conntrack_acct.h>
+ #include <linux/kernel.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+@@ -41,14 +42,17 @@
+ {
+ 	struct u64_stats_sync *nft_sync;
+ 	struct nft_counter *this_cpu;
++	u64 bytes, packets;
++
++	nf_ka_count(pkt->skb, &bytes, &packets);
+ 
+ 	local_bh_disable();
+ 	this_cpu = this_cpu_ptr(priv->counter);
+ 	nft_sync = this_cpu_ptr(&nft_counter_sync);
+ 
+ 	u64_stats_update_begin(nft_sync);
+-	u64_stats_add(&this_cpu->bytes, pkt->skb->len);
+-	u64_stats_inc(&this_cpu->packets);
++	u64_stats_add(&this_cpu->bytes, bytes);
++	u64_stats_add(&this_cpu->packets, packets);
+ 	u64_stats_update_end(nft_sync);
+ 
+ 	local_bh_enable();
+--- a/net/ipv4/netfilter/ip_tables.c
++++ b/net/ipv4/netfilter/ip_tables.c
+@@ -7,6 +7,7 @@
+  * Copyright (C) 2006-2010 Patrick McHardy <kaber@trash.net>
+  */
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++#include <net/netfilter/nf_conntrack_acct.h>
+ #include <linux/cache.h>
+ #include <linux/capability.h>
+ #include <linux/skbuff.h>
+@@ -290,6 +291,9 @@
+ 	const struct xt_table_info *private;
+ 	struct xt_action_param acpar;
+ 	unsigned int addend;
++	u64 bytes, packets;
++
++	nf_ka_count(skb, &bytes, &packets);
+ 
+ 	/* Initialization */
+ 	WARN_ON(!(table->valid_hooks & (1 << hook)));
+@@ -303,7 +307,7 @@
+ 		struct xt_counters *counter;
+ 
+ 		counter = xt_get_this_cpu_counter(&e->counters);
+-		ADD_COUNTER(*counter, skb->len, 1);
++		ADD_COUNTER(*counter, bytes, packets);
+ 		local_bh_enable();
+ 		return verdict;
+ 	}
+@@ -358,7 +362,7 @@
+ 		}
+ 
+ 		counter = xt_get_this_cpu_counter(&e->counters);
+-		ADD_COUNTER(*counter, skb->len, 1);
++		ADD_COUNTER(*counter, bytes, packets);
+ 
+ 		t = ipt_get_target_c(e);
+ 		WARN_ON(!t->u.kernel.target);
+--- a/net/ipv6/netfilter/ip6_tables.c
++++ b/net/ipv6/netfilter/ip6_tables.c
+@@ -9,6 +9,7 @@
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
++#include <net/netfilter/nf_conntrack_acct.h>
+ #include <linux/kernel.h>
+ #include <linux/capability.h>
+ #include <linux/in.h>
+@@ -260,6 +261,9 @@
+ 	const struct xt_table_info *private;
+ 	struct xt_action_param acpar;
+ 	unsigned int addend;
++	u64 bytes, packets;
++
++	nf_ka_count(skb, &bytes, &packets);
+ 
+ 	/* Initialization */
+ 	stackidx = 0;
+@@ -318,7 +322,7 @@
+ 		}
+ 
+ 		counter = xt_get_this_cpu_counter(&e->counters);
+-		ADD_COUNTER(*counter, skb->len, 1);
++		ADD_COUNTER(*counter, bytes, packets);
+ 
+ 		t = ip6t_get_target_c(e);
+ 		WARN_ON(!t->u.kernel.target);
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -4544,6 +4544,12 @@
+ 	bool again = false;
+ 	enum skb_drop_reason reason;
+ 
++	/* A PPE duplicate must never be queued for a second transmission. */
++	if (unlikely(skb->ppe_ka)) {
++		kfree_skb(skb);
++		return NET_XMIT_DROP;
++	}
++
+ 	skb_reset_mac_header(skb);
+ 	skb_assert_len(skb);
+ 

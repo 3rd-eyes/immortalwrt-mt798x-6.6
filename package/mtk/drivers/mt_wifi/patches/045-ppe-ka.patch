@@ -1,0 +1,28 @@
+--- a/mt_wifi/os/linux/rt_profile.c
++++ b/mt_wifi/os/linux/rt_profile.c
+@@ -1796,8 +1796,12 @@
+ 		if (pAd->CommonCfg.whnat_en && rx_wdev &&
+ 		    (rx_wdev->wdev_type == WDEV_TYPE_AP ||
+ 		     rx_wdev->wdev_type == WDEV_TYPE_STA) &&
+-		    (hc_get_chip_cap(pAd->hdev_ctrl)->tkn_info.feature & TOKEN_RX))
+-			mtk_ppe_wifi_rx_check(RTPKT_TO_OSPKT(pRxPkt));
++		    (hc_get_chip_cap(pAd->hdev_ctrl)->tkn_info.feature & TOKEN_RX) &&
++		    !mtk_ppe_wifi_rx_check(RTPKT_TO_OSPKT(pRxPkt))) {
++			MEM_DBG_PKT_ALLOC_INC(pRxPkt);
++			RELEASE_NDIS_PACKET(pAd, pRxPkt, NDIS_STATUS_FAILURE);
++			return;
++		}
+ 	}
+ #endif
+ 	RtmpOsPktRcvHandle(pRxPkt, napi);
+--- a/mt_wifi/os/linux/rt_linux.c
++++ b/mt_wifi/os/linux/rt_linux.c
+@@ -2747,7 +2747,7 @@
+ 
+ #endif /* CONFIG_CSO_SUPPORT */
+ 
+-	if (napi && in_serving_softirq())
++	if (napi && in_serving_softirq() && !skb->ppe_ka)
+ 		napi_gro_receive((struct napi_struct *)napi, skb);
+ 	else {
+ #ifdef IXIA_C50_MODE
