@@ -5,7 +5,7 @@ LUCI_DEPENDS:=+nftables +kmod-nft-bridge
 LUCI_PKGARCH:=all
 
 PKG_VERSION:=1
-PKG_RELEASE:=13
+PKG_RELEASE:=16
 
 include $(TOPDIR)/feeds/luci/luci.mk
 
