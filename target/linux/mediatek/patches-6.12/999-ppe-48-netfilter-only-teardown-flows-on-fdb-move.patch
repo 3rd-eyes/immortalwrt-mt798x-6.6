@@ -1,0 +1,100 @@
+Subject: [PATCH] netfilter: limit FDB flow teardown to learned port moves
+
+Hardware forwarding can leave an active client's bridge FDB entry idle.
+Mark the old-port delete on a learned move so ordinary ageing and FDB
+replay do not queue flow cleanup. A new entry learned after expiry has
+no previous port and therefore cannot signal a move.
+---
+--- a/include/net/switchdev.h
++++ b/include/net/switchdev.h
+@@ -249,7 +249,8 @@
+ 	u8 added_by_user:1,
+ 	   is_local:1,
+ 	   locked:1,
+-	   offloaded:1;
++	   offloaded:1,
++	   is_roaming:1;
+ };
+ 
+ struct switchdev_notifier_port_obj_info {
+--- a/net/bridge/br_private.h
++++ b/net/bridge/br_private.h
+@@ -2194,7 +2194,8 @@
+ 			       unsigned long mask,
+ 			       struct netlink_ext_ack *extack);
+ void br_switchdev_fdb_notify(struct net_bridge *br,
+-			     const struct net_bridge_fdb_entry *fdb, int type);
++			     const struct net_bridge_fdb_entry *fdb,
++			     int type, bool is_roaming);
+ void br_switchdev_mdb_notify(struct net_device *dev,
+ 			     struct net_bridge_mdb_entry *mp,
+ 			     struct net_bridge_port_group *pg,
+@@ -2300,7 +2301,8 @@
+ 
+ static inline void
+ br_switchdev_fdb_notify(struct net_bridge *br,
+-			const struct net_bridge_fdb_entry *fdb, int type)
++			const struct net_bridge_fdb_entry *fdb,
++			int type, bool is_roaming)
+ {
+ }
+ 
+--- a/net/bridge/br_switchdev.c
++++ b/net/bridge/br_switchdev.c
+@@ -138,13 +138,15 @@
+ 	item->offloaded = test_bit(BR_FDB_OFFLOADED, &fdb->flags);
+ 	item->is_local = test_bit(BR_FDB_LOCAL, &fdb->flags);
+ 	item->locked = false;
++	item->is_roaming = false;
+ 	item->info.dev = (!p || item->is_local) ? br->dev : p->dev;
+ 	item->info.ctx = ctx;
+ }
+ 
+ void
+ br_switchdev_fdb_notify(struct net_bridge *br,
+-			const struct net_bridge_fdb_entry *fdb, int type)
++			const struct net_bridge_fdb_entry *fdb,
++			int type, bool is_roaming)
+ {
+ 	struct switchdev_notifier_fdb_info item;
+ 
+@@ -163,6 +165,7 @@
+ 		return;
+ 
+ 	br_switchdev_fdb_populate(br, &item, fdb, NULL);
++	item.is_roaming = is_roaming;
+ 
+ 	switch (type) {
+ 	case RTM_DELNEIGH:
+--- a/net/bridge/br_fdb.c
++++ b/net/bridge/br_fdb.c
+@@ -190,7 +190,7 @@
+ 	int err = -ENOBUFS;
+ 
+ 	if (swdev_notify)
+-		br_switchdev_fdb_notify(br, fdb, type);
++		br_switchdev_fdb_notify(br, fdb, type, false);
+ 
+ 	skb = nlmsg_new(fdb_nlmsg_size(), GFP_ATOMIC);
+ 	if (skb == NULL)
+@@ -927,7 +927,7 @@
+ 			/* fastpath: update of existing entry */
+ 			if (unlikely(source != READ_ONCE(fdb->dst) &&
+ 				     !test_bit(BR_FDB_STICKY, &fdb->flags))) {
+-				br_switchdev_fdb_notify(br, fdb, RTM_DELNEIGH);
++				br_switchdev_fdb_notify(br, fdb, RTM_DELNEIGH, true);
+ 				WRITE_ONCE(fdb->dst, source);
+ 				fdb_modified = true;
+ 				/* Take over HW learned entry */
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -531,6 +531,9 @@
+ 	if (!fdb_info || !fdb_info->addr || !fdb_info->info.dev)
+ 		return NOTIFY_DONE;
+ 
++	if (!fdb_info->is_roaming)
++		return NOTIFY_DONE;
++
+ 	if (fdb_info->is_local || is_multicast_ether_addr(fdb_info->addr))
+ 		return NOTIFY_DONE;
+ 
