@@ -1,0 +1,606 @@
+Subject: [PATCH] net: mediatek: inject USB Ethernet ingress into PPE0 via QDMA
+
+Enable with echo +usb0 > /sys/class/net/eth0/ppd on the first GMAC.
+Use -usb0 to detach. Enable before establishing flows. The USB port
+must share a hardware flowtable with a working MTK callback. Reserve
+skb mark bit 31 for returned frames. Requires in-band VLAN with DEI
+on QDMA returns. USB egress remains a software path.
+Check GMAC VLAN features before tagging. Bypass UDP GSO and leave
+fragment layout checks and fallback to the existing MTK TX path.
+Leave split IP headers on the normal USB RX path.
+
+diff --git a/drivers/net/ethernet/mediatek/Makefile b/drivers/net/ethernet/mediatek/Makefile
+index 462ca49..4853aba 100644
+--- a/drivers/net/ethernet/mediatek/Makefile
++++ b/drivers/net/ethernet/mediatek/Makefile
+@@ -5,6 +5,7 @@
+ 
+ obj-$(CONFIG_NET_MEDIATEK_SOC) += mtk_eth.o
+ mtk_eth-y := mtk_eth_soc.o mtk_eth_path.o mtk_eth_ptp.o mtk_eth_dbg.o mtk_ppe.o mtk_ppe_debugfs.o mtk_ppe_offload.o
++mtk_eth-y += mtk_ppd.o
+ mtk_eth-$(CONFIG_NET_MEDIATEK_SOC_WED) += mtk_wed.o mtk_wed_mcu.o mtk_wed_wo.o
+ ifdef CONFIG_DEBUG_FS
+ mtk_eth-$(CONFIG_NET_MEDIATEK_SOC_WED) += mtk_wed_debugfs.o
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+index f4da9f6..eae22a6 100644
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -2020,6 +2020,9 @@ static void mtk_tx_set_dma_desc_v2(struct net_device *dev, void *txd,
+ 		break;
+ 	}
+ 
++	if (unlikely(info->ppd))
++		data = PSE_PPE0_PORT << TX_DMA_FPORT_SHIFT_V2;
++
+ 	data |= TX_DMA_SWC_V2 | QID_BITS_V2(info->qid);
+ 
+ 	/* Set tport */
+@@ -2033,7 +2036,8 @@ static void mtk_tx_set_dma_desc_v2(struct net_device *dev, void *txd,
+ 		/* tx checksum offload */
+ 		if (info->csum)
+ 			data |= TX_DMA_CHKSUM_V2;
+-		if (mtk_is_netsys_v3_or_greater(eth) && netdev_uses_dsa(dev))
++		if (!info->ppd && mtk_is_netsys_v3_or_greater(eth) &&
++		    netdev_uses_dsa(dev))
+ 			data |= TX_DMA_SPTAG_V3;
+ 	}
+ 	WRITE_ONCE(desc->txd5, data);
+@@ -2149,7 +2153,7 @@ mtk_tx_update_port(struct sk_buff *skb, struct tcphdr *th,
+ 
+ static int mtk_tx_map(struct sk_buff *skb, struct net_device *dev,
+ 		      int tx_num, struct mtk_tx_ring *ring, bool gso,
+-		      unsigned int header_len)
++		      unsigned int header_len, bool ppd)
+ {
+ 	struct mtk_tx_dma_desc_info txd_info;
+ 	struct mtk_tx_map_state state = {
+@@ -2180,6 +2184,7 @@ static int mtk_tx_map(struct sk_buff *skb, struct net_device *dev,
+ next:
+ 	txd_info = (struct mtk_tx_dma_desc_info){
+ 		.gso = gso,
++		.ppd = ppd,
+ 		.qid = queue,
+ 		.cdrt = 0,
+ 		.tport = 0,
+@@ -2269,6 +2274,7 @@ next_frag:
+ 
+ 		frag_size = skb_frag_size(frag);
+ 		memset(&txd_info, 0, sizeof(struct mtk_tx_dma_desc_info));
++		txd_info.ppd = ppd;
+ 		txd_info.qid = queue;
+ 		offset = 0;
+ 
+@@ -2333,7 +2339,7 @@ next_frag:
+ 	wmb();
+ 
+ 	if (MTK_HAS_CAPS(soc->caps, MTK_QDMA)) {
+-		if (netif_xmit_stopped(txq) || !netdev_xmit_more())
++		if (ppd || netif_xmit_stopped(txq) || !netdev_xmit_more())
+ 			mtk_w32(eth, state.txd->txd2, soc->reg_map->qdma.ctx_ptr);
+ 	} else {
+ 		int next_idx;
+@@ -2446,7 +2452,8 @@ static bool mtk_skb_valid_gso(struct mtk_eth *eth, struct sk_buff *skb,
+ 	       skb_headlen(skb) > header_len;
+ }
+ 
+-static netdev_tx_t mtk_start_xmit(struct sk_buff *skb, struct net_device *dev)
++static netdev_tx_t __mtk_start_xmit(struct sk_buff *skb, struct net_device *dev,
++				    bool ppd)
+ {
+ 	struct mtk_mac *mac = netdev_priv(dev);
+ 	struct mtk_eth *eth = mac->hw;
+@@ -2517,7 +2524,7 @@ static netdev_tx_t mtk_start_xmit(struct sk_buff *skb, struct net_device *dev)
+ send:
+ 	skb_list_walk_safe(skb, skb, next) {
+ 		if ((mtk_skb_has_small_frag(skb) && skb_linearize(skb)) ||
+-		    mtk_tx_map(skb, dev, tx_num, ring, gso, header_len) < 0) {
++		    mtk_tx_map(skb, dev, tx_num, ring, gso, header_len, ppd) < 0) {
+ 				stats->tx_dropped++;
+ 				dev_kfree_skb_any(skb);
+ 		}
+@@ -2540,6 +2547,44 @@ dropped:
+ 	return NETDEV_TX_OK;
+ }
+ 
++static netdev_tx_t mtk_start_xmit(struct sk_buff *skb, struct net_device *dev)
++{
++	return __mtk_start_xmit(skb, dev, false);
++}
++
++/* USB ingress runs with BH disabled. Consume exactly one detached skb. */
++void mtk_eth_ppd_xmit(struct sk_buff *skb, struct net_device *dev)
++{
++	struct mtk_mac *mac = netdev_priv(dev);
++	struct mtk_eth *eth = mac->hw;
++	struct netdev_queue *txq;
++	unsigned int n;
++	u16 queue;
++
++	n = min_t(unsigned int, MTK_QDMA_NUM_QUEUES, dev->real_num_tx_queues);
++	if (unlikely(!n))
++		goto drop;
++	queue = n - 1;
++	skb_set_queue_mapping(skb, queue);
++	if (skb->ip_summed == CHECKSUM_PARTIAL)
++		skb_set_transport_header(skb, skb_checksum_start_offset(skb));
++
++	txq = netdev_get_tx_queue(dev, queue);
++	if (unlikely(READ_ONCE(txq->xmit_lock_owner) == smp_processor_id()))
++		goto drop;
++
++	HARD_TX_LOCK(dev, txq, smp_processor_id());
++	if (likely(netif_running(dev) && netif_device_present(dev) &&
++		   !netif_xmit_frozen_or_drv_stopped(txq)) &&
++	    __mtk_start_xmit(skb, dev, true) == NETDEV_TX_OK) {
++		txq_trans_update(txq);
++		skb = NULL;
++	}
++	HARD_TX_UNLOCK(dev, txq);
++drop:
++	kfree_skb(skb);
++}
++
+ static void mtk_update_rx_cpu_idx(struct mtk_eth *eth, struct mtk_rx_ring *ring)
+ {
+ 	mtk_w32(eth, ring->calc_idx, ring->crx_idx_reg);
+@@ -2885,6 +2930,7 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
+ 		struct net_device *netdev = NULL;
+ 		u32 hash, reason;
+ 		u16 cdrt = 0;
++		bool ppd = false;
+ 		int mac = 0;
+ 
+ 		idx = NEXT_DESP_IDX(ring->calc_idx, ring->dma_size);
+@@ -2899,6 +2945,9 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
+ 			u32 val = RX_DMA_GET_SPORT_V2(trxd.rxd5);
+ 
+ 			switch (val) {
++			case PSE_QDMA_TX_PORT:
++				ppd = READ_ONCE(eth->ppd_active);
++				break;
+ 			case PSE_GDM1_PORT:
+ 			case PSE_GDM2_PORT:
+ 				mac = val - 1;
+@@ -2909,6 +2958,9 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
+ 			default:
+ 				break;
+ 			}
++		} else if (unlikely(READ_ONCE(eth->ppd_active)) &&
++			   RX_DMA_GET_SPORT(trxd.rxd4) == PSE_QDMA_TX_PORT) {
++			ppd = true;
+ 		} else if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628) &&
+ 			   !(trxd.rxd4 & RX_DMA_SPECIAL_TAG)) {
+ 			mac = RX_DMA_GET_SPORT(trxd.rxd4) - 1;
+@@ -3044,6 +3096,25 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
+ 			skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 		else
+ 			skb_checksum_none_assert(skb);
++
++		if (unlikely(ppd)) {
++			struct net_device *usb;
++
++			rcu_read_lock();
++			usb = mtk_ppd_rx(eth, skb);
++			if (!usb) {
++				kfree_skb(skb);
++			} else {
++				skb->protocol = eth_type_trans(skb, usb);
++				if (reason == MTK_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED &&
++				    hash != (mtk_is_netsys_v3_or_greater(eth) ?
++					     MTK_RXD5_FOE_ENTRY : MTK_RXD4_FOE_ENTRY))
++					mtk_ppe_check_skb(eth->ppe[0], skb, hash);
++				netif_receive_skb(skb);
++			}
++			rcu_read_unlock();
++			goto skip_rx;
++		}
+ 		skb->protocol = eth_type_trans(skb, netdev);
+ 
+ 		/* When using VLAN untagging in combination with DSA, the
+@@ -7974,6 +8045,7 @@ static int mtk_probe(struct platform_device *pdev)
+ 	eth->rx_buf_len = MTK_MAX_RX_LENGTH;
+ 
+ 	platform_set_drvdata(pdev, eth);
++	mtk_ppd_init(eth);
+ 	schedule_delayed_work(&eth->reset.monitor_work,
+ 			      MTK_DMA_MONITOR_TIMEOUT);
+ 
+@@ -8016,6 +8088,7 @@ static void mtk_remove(struct platform_device *pdev)
+ 	struct mtk_mac *mac;
+ 	int i;
+ 
++	mtk_ppd_exit(eth);
+ 	cancel_delayed_work_sync(&eth->reset.monitor_work);
+ 	cancel_work_sync(&eth->pending_work);
+ 	mtk_wifi_ppe_set(NULL);
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.h b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+index 2e4e40e..2e37cf9 100644
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -11,6 +11,7 @@
+ 
+ #include <linux/dma-mapping.h>
+ #include <linux/netdevice.h>
++#include <linux/if_vlan.h>
+ #include <linux/of_net.h>
+ #include <linux/u64_stats_sync.h>
+ #include <linux/refcount.h>
+@@ -1587,6 +1588,7 @@ struct mtk_tx_dma_desc_info {
+ 	u8		vlan:1;
+ 	u8		first:1;
+ 	u8		last:1;
++	u8		ppd:1;
+ };
+ 
+ struct mtk_reg_map {
+@@ -1770,6 +1772,12 @@ enum mtk_reset_event_id {
+  */
+ 
+ struct mtk_eth {
++	DECLARE_BITMAP(ppd_bitmap, VLAN_N_VID);
++	struct list_head	ppd_hooks;
++	struct notifier_block	ppd_nb;
++	bool			ppd_ready;
++	bool			ppd_active;
++
+ 	struct device			*dev;
+ 	struct device			*dma_dev;
+ 	void __iomem			*base;
+@@ -2208,6 +2216,19 @@ int mtk_ptp_clock_deinit(struct mtk_eth *eth);
+ int mtk_eth_offload_init(struct mtk_eth *eth);
+ int mtk_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
+ 		     void *type_data);
++static inline bool mtk_ppd_enabled(struct mtk_eth *eth,
++				   const struct net_device *dev)
++{
++	return dev && dev->ifindex > 0 && dev->ifindex < VLAN_VID_MASK &&
++	       net_eq(dev_net(dev), &init_net) &&
++	       test_bit(dev->ifindex, eth->ppd_bitmap);
++}
++
++void mtk_ppd_init(struct mtk_eth *eth);
++void mtk_ppd_exit(struct mtk_eth *eth);
++struct net_device *mtk_ppd_rx(struct mtk_eth *eth, struct sk_buff *skb);
++void mtk_eth_ppd_xmit(struct sk_buff *skb, struct net_device *dev);
++
+ int mtk_flow_offload_cmd(struct mtk_eth *eth, struct flow_cls_offload *cls,
+ 			 int ppe_index);
+ void mtk_flow_offload_cleanup(struct mtk_eth *eth, struct list_head *list);
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppd.c b/drivers/net/ethernet/mediatek/mtk_ppd.c
+new file mode 100644
+index 0000000..cc786d7
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/mtk_ppd.c
+@@ -0,0 +1,317 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* USB Ethernet ingress via QDMA and PPE0. Internal VLAN VID = ifindex. */
++#include <linux/etherdevice.h>
++#include <linux/netfilter.h>
++#include <linux/rtnetlink.h>
++#include <linux/tcp.h>
++#include <linux/udp.h>
++#include <net/ip.h>
++#include <net/ipv6.h>
++#include "mtk_eth_soc.h"
++
++#if IS_ENABLED(CONFIG_NETFILTER_INGRESS) && IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++
++/* Reserve this mark bit for one pass through the USB ingress hook. */
++#define PPD_RETURN BIT(31)
++
++struct ppd_port {
++	struct list_head list;
++	struct nf_hook_ops ops;
++};
++
++static bool ppd_eligible(struct sk_buff *skb, const struct net_device *out)
++{
++	const struct ipv6hdr *ip6;
++	const struct iphdr *ip;
++	netdev_features_t features;
++	unsigned int off, tcp_gso;
++	bool ipv4, gso;
++	u8 proto;
++
++	ipv4 = skb->protocol == htons(ETH_P_IP);
++	if (unlikely(!ipv4 && skb->protocol != htons(ETH_P_IPV6)))
++		return false;
++
++	if (unlikely(skb->pkt_type != PACKET_HOST || skb->mark ||
++		     skb_vlan_tag_present(skb) || skb->encapsulation ||
++		     skb->sk || secpath_exists(skb) || skb_shared(skb) ||
++		     !skb_frags_readable(skb) || !skb_mac_header_was_set(skb) ||
++		     skb_mac_offset(skb) != -ETH_HLEN || skb_network_offset(skb) ||
++		     is_multicast_ether_addr(eth_hdr(skb)->h_dest)))
++		return false;
++
++	/* Leave split IP headers to the stack instead of copying fragments. */
++	if (ipv4) {
++		if (unlikely(skb_headlen(skb) < sizeof(*ip)))
++			return false;
++		ip = ip_hdr(skb);
++		if (ip->version != 4 || ip->ihl != 5 ||
++		    ip_is_fragment(ip) || ipv4_is_multicast(ip->daddr))
++			return false;
++		proto = ip->protocol;
++		off = sizeof(*ip);
++		tcp_gso = SKB_GSO_TCPV4;
++	} else {
++		if (unlikely(skb_headlen(skb) < sizeof(*ip6)))
++			return false;
++		ip6 = ipv6_hdr(skb);
++		if (ip6->version != 6 || ipv6_addr_is_multicast(&ip6->daddr))
++			return false;
++		proto = ip6->nexthdr;
++		off = sizeof(*ip6);
++		tcp_gso = SKB_GSO_TCPV6;
++	}
++
++	gso = skb_is_gso(skb);
++	if (proto != IPPROTO_TCP && (proto != IPPROTO_UDP || gso))
++		return false;
++
++	/* Check the target GMAC before pushing Ethernet and tagging the skb. */
++	features = READ_ONCE(out->features);
++	if (unlikely(!(features & NETIF_F_HW_VLAN_CTAG_TX)))
++		return false;
++	features &= out->vlan_features;
++	if (unlikely(skb_needs_linearize(skb, features)))
++		return false;
++
++	if (skb->ip_summed == CHECKSUM_PARTIAL &&
++	    (!can_checksum_protocol(features, skb->protocol) ||
++	     skb_csum_is_sctp(skb) || skb_checksum_start_offset(skb) != off ||
++	     skb->csum_offset != (proto == IPPROTO_TCP ?
++				  offsetof(struct tcphdr, check) :
++				  offsetof(struct udphdr, check))))
++		return false;
++
++	if (!gso)
++		return true;
++
++	if (!(skb_shinfo(skb)->gso_type & tcp_gso) ||
++	    skb_shinfo(skb)->gso_segs > READ_ONCE(out->gso_max_segs) ||
++	    skb->len + ETH_HLEN >= netif_get_gso_max_size(out, skb) ||
++	    !skb_gso_ok(skb, features))
++		return false;
++
++	/* Only fraglist GSO can carry already completed checksums. */
++	if (skb->ip_summed != CHECKSUM_PARTIAL &&
++	    (skb->ip_summed != CHECKSUM_UNNECESSARY ||
++	     !(skb_shinfo(skb)->gso_type & SKB_GSO_FRAGLIST)))
++		return false;
++
++	/* The driver checks fragment sizes and handles its own GSO fallback. */
++	return skb_transport_header_was_set(skb) && skb_transport_offset(skb) == off &&
++	       skb_headlen(skb) >= off + sizeof(struct tcphdr) &&
++	       tcp_hdr(skb)->doff >= 5 && skb_tcp_all_headers(skb) <= skb_headlen(skb);
++}
++
++static unsigned int ppd_ingress(void *priv, struct sk_buff *skb,
++				const struct nf_hook_state *state)
++{
++	struct mtk_eth *eth = priv;
++	struct net_device *out = eth->netdev[0];
++
++	if (skb->mark & PPD_RETURN) {
++		skb->mark &= ~PPD_RETURN;
++		return NF_ACCEPT;
++	}
++	if (skb->dev != state->in || !mtk_ppd_enabled(eth, state->in) ||
++	    !netif_running(out) ||
++	    !net_eq(dev_net(out), &init_net) || !netif_device_present(out) ||
++	    test_bit(MTK_RESETTING, &eth->state) || !ppd_eligible(skb, out))
++		return NF_ACCEPT;
++
++	skb_push(skb, ETH_HLEN);
++	__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q),
++			       VLAN_CFI_MASK | state->in->ifindex);
++	skb->dev = out;
++	skb_mark_not_on_list(skb);
++	mtk_eth_ppd_xmit(skb, out);
++	return NF_STOLEN;
++}
++
++/* Caller holds RCU through receive processing. */
++struct net_device *mtk_ppd_rx(struct mtk_eth *eth, struct sk_buff *skb)
++{
++	struct vlan_ethhdr *vh;
++	struct net_device *dev;
++	u16 tci;
++
++	if (!pskb_may_pull(skb, VLAN_ETH_HLEN))
++		return NULL;
++	vh = (struct vlan_ethhdr *)skb->data;
++	tci = ntohs(vh->h_vlan_TCI);
++	if (vh->h_vlan_proto != htons(ETH_P_8021Q) || !(tci & VLAN_CFI_MASK))
++		return NULL;
++
++	dev = dev_get_by_index_rcu(&init_net, tci & VLAN_VID_MASK);
++	if (!mtk_ppd_enabled(eth, dev) || !netif_running(dev) ||
++	    !netif_device_present(dev))
++		return NULL;
++
++	skb_reset_mac_header(skb);
++	skb->protocol = vh->h_vlan_proto;
++	if (skb_vlan_pop(skb))
++		return NULL;
++
++	skb->mark |= PPD_RETURN;
++	return dev;
++}
++
++static int ppd_del(struct mtk_eth *eth, struct net_device *dev)
++{
++	struct ppd_port *port;
++
++	list_for_each_entry(port, &eth->ppd_hooks, list) {
++		if (port->ops.dev != dev)
++			continue;
++		clear_bit(dev->ifindex, eth->ppd_bitmap);
++		nf_unregister_net_hook(&init_net, &port->ops);
++		list_del(&port->list);
++		synchronize_net();
++		dev_put(dev);
++		kfree(port);
++		if (list_empty(&eth->ppd_hooks))
++			WRITE_ONCE(eth->ppd_active, false);
++		return 0;
++	}
++	return -ENOENT;
++}
++
++static int ppd_add(struct mtk_eth *eth, struct net_device *dev)
++{
++	struct device *parent = dev->dev.parent;
++	struct ppd_port *port;
++	int err;
++
++	if (dev->type != ARPHRD_ETHER || dev->addr_len != ETH_ALEN ||
++	    !parent || !parent->bus || strcmp(parent->bus->name, "usb"))
++		return -EOPNOTSUPP;
++	if (dev->ifindex <= 0 || dev->ifindex >= VLAN_VID_MASK)
++		return -ERANGE;
++	if (mtk_ppd_enabled(eth, dev))
++		return -EEXIST;
++
++	port = kzalloc(sizeof(*port), GFP_KERNEL);
++	if (!port)
++		return -ENOMEM;
++	port->ops.hook = ppd_ingress;
++	port->ops.priv = eth;
++	port->ops.dev = dev;
++	port->ops.pf = NFPROTO_NETDEV;
++	port->ops.hooknum = NF_NETDEV_INGRESS;
++	port->ops.priority = -300;
++	err = nf_register_net_hook(&init_net, &port->ops);
++	if (err) {
++		kfree(port);
++		return err;
++	}
++	dev_hold(dev);
++	list_add_tail(&port->list, &eth->ppd_hooks);
++	WRITE_ONCE(eth->ppd_active, true);
++	set_bit(dev->ifindex, eth->ppd_bitmap);
++	return 0;
++}
++
++static int ppd_event(struct notifier_block *nb, unsigned long event, void *ptr)
++{
++	struct mtk_eth *eth = container_of(nb, struct mtk_eth, ppd_nb);
++
++	if (event == NETDEV_UNREGISTER)
++		ppd_del(eth, netdev_notifier_info_to_dev(ptr));
++	return NOTIFY_DONE;
++}
++
++static ssize_t ppd_show(struct device *d, struct device_attribute *attr, char *buf)
++{
++	struct mtk_mac *mac = netdev_priv(to_net_dev(d));
++	struct ppd_port *port;
++	int n = 0;
++
++	if (!rtnl_trylock())
++		return restart_syscall();
++	list_for_each_entry(port, &mac->hw->ppd_hooks, list) {
++		n += sysfs_emit_at(buf, n, "%s %d\n", port->ops.dev->name,
++				   port->ops.dev->ifindex);
++		if (n >= PAGE_SIZE - IFNAMSIZ - 16)
++			break;
++	}
++	rtnl_unlock();
++	return n;
++}
++
++static ssize_t ppd_store(struct device *d, struct device_attribute *attr,
++			 const char *buf, size_t count)
++{
++	struct mtk_mac *mac = netdev_priv(to_net_dev(d));
++	struct net_device *dev;
++	char name[IFNAMSIZ];
++	size_t len;
++	int err;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (count < 2 || (buf[0] != '+' && buf[0] != '-'))
++		return -EINVAL;
++	len = count - 1 - (buf[count - 1] == '\n');
++	if (!len || len >= sizeof(name))
++		return -EINVAL;
++	memcpy(name, buf + 1, len);
++	name[len] = 0;
++
++	if (!rtnl_trylock())
++		return restart_syscall();
++	dev = __dev_get_by_name(&init_net, name);
++	if (!dev || !net_eq(dev_net(to_net_dev(d)), &init_net))
++		err = -ENODEV;
++	else if (buf[0] == '+')
++		err = ppd_add(mac->hw, dev);
++	else
++		err = ppd_del(mac->hw, dev);
++	rtnl_unlock();
++	return err ? err : count;
++}
++static DEVICE_ATTR_RW(ppd);
++
++void mtk_ppd_init(struct mtk_eth *eth)
++{
++	int err;
++
++	if (!eth->netdev[0] || !mtk_is_netsys_v2_or_greater(eth) ||
++	    !MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA) || !eth->ppe[0])
++		return;
++	INIT_LIST_HEAD(&eth->ppd_hooks);
++	eth->ppd_nb.notifier_call = ppd_event;
++	err = register_netdevice_notifier(&eth->ppd_nb);
++	if (err)
++		goto warn;
++	err = device_create_file(&eth->netdev[0]->dev, &dev_attr_ppd);
++	if (!err) {
++		eth->ppd_ready = true;
++		return;
++	}
++	unregister_netdevice_notifier(&eth->ppd_nb);
++warn:
++	dev_warn(eth->dev, "PPD disabled (%d)\n", err);
++}
++
++void mtk_ppd_exit(struct mtk_eth *eth)
++{
++	struct ppd_port *p, *tmp;
++
++	if (!eth->ppd_ready)
++		return;
++	device_remove_file(&eth->netdev[0]->dev, &dev_attr_ppd);
++	rtnl_lock();
++	list_for_each_entry_safe(p, tmp, &eth->ppd_hooks, list)
++		ppd_del(eth, p->ops.dev);
++	rtnl_unlock();
++	unregister_netdevice_notifier(&eth->ppd_nb);
++	eth->ppd_ready = false;
++}
++#else
++void mtk_ppd_init(struct mtk_eth *eth) {}
++void mtk_ppd_exit(struct mtk_eth *eth) {}
++struct net_device *mtk_ppd_rx(struct mtk_eth *eth, struct sk_buff *skb)
++{
++	return NULL;
++}
++#endif
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+index 9e94e0f..ecb22c4 100644
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -692,7 +692,9 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
+ 			 * flow never binds in HW.
+ 			 */
+ 			mtk_flow_get_dsa_port(&idev, NULL);
+-			if (mtk_flow_is_valid_idev(eth, idev)) {
++			if (mtk_ppd_enabled(eth, idev)) {
++				ppe_index = 0;
++			} else if (mtk_flow_is_valid_idev(eth, idev)) {
+ 				struct mtk_mac *mac = netdev_priv(idev);
+ 
+ 				if (WARN_ON(mac->ppe_idx >= eth->soc->ppe_num))
